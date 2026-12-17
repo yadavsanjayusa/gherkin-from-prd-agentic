@@ -1,0 +1,4 @@
+# Drop hand-curated (PRD, expected .feature) pairs in this directory.
+# The `gherkin-agent eval` command will run the agent over every PRD here
+# and produce a summary table. Use this as your quality gate before each
+# prompt/model change.
