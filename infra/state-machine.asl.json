@@ -1,0 +1,255 @@
+{
+  "Comment": "PRD -> Gherkin pipeline (Phase 3). Distributed Map fans out per PRD; each branch invokes the Test Generation Agent; low-confidence runs pause for HITL approval; failures route to a DLQ.",
+  "StartAt": "ValidateIntake",
+  "TimeoutSeconds": 14400,
+
+  "States": {
+
+    "ValidateIntake": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${IntakeValidatorArn}",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "manifest_bucket.$": "$.Payload.manifest_bucket",
+        "manifest_key.$": "$.Payload.manifest_key",
+        "run_id.$": "$.Payload.run_id"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "ProcessAllPrds"
+    },
+
+    "ProcessAllPrds": {
+      "Type": "Map",
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "DISTRIBUTED",
+          "ExecutionType": "STANDARD"
+        },
+        "StartAt": "RunAgent",
+        "States": {
+
+          "RunAgent": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${RunAgentArn}",
+              "Payload": {
+                "bucket.$": "$.bucket",
+                "key.$": "$.key",
+                "run_id.$": "$$.Execution.Input.run_id"
+              }
+            },
+            "ResultSelector": {
+              "prd_key.$": "$.Payload.prd_key",
+              "feature_s3_uri.$": "$.Payload.feature_s3_uri",
+              "feature_body.$": "$.Payload.feature_body",
+              "confidence.$": "$.Payload.confidence",
+              "hitl_required.$": "$.Payload.hitl_required",
+              "model_used.$": "$.Payload.model_used",
+              "refinement_rounds.$": "$.Payload.refinement_rounds",
+              "trace_id.$": "$.Payload.trace_id"
+            },
+            "Retry": [
+              {
+                "ErrorEquals": [
+                  "Bedrock.ThrottlingException",
+                  "Bedrock.ServiceUnavailableException",
+                  "Bedrock.ModelTimeoutException"
+                ],
+                "IntervalSeconds": 5,
+                "MaxAttempts": 5,
+                "BackoffRate": 2,
+                "JitterStrategy": "FULL"
+              },
+              {
+                "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"],
+                "IntervalSeconds": 2,
+                "MaxAttempts": 3,
+                "BackoffRate": 2
+              },
+              {
+                "ErrorEquals": ["States.TaskFailed"],
+                "IntervalSeconds": 5,
+                "MaxAttempts": 2,
+                "BackoffRate": 2
+              }
+            ],
+            "Catch": [
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.error",
+                "Next": "NormalizeAgentFailure"
+              }
+            ],
+            "Next": "CheckConfidence"
+          },
+
+          "NormalizeAgentFailure": {
+            "Type": "Pass",
+            "Parameters": {
+              "prd_key.$": "$.key",
+              "error.$": "$.error"
+            },
+            "Next": "SendToDLQ"
+          },
+
+          "CheckConfidence": {
+            "Type": "Choice",
+            "Choices": [
+              {
+                "Variable": "$.hitl_required",
+                "BooleanEquals": true,
+                "Next": "HumanApproval"
+              }
+            ],
+            "Default": "OpenPullRequest"
+          },
+
+          "HumanApproval": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+            "TimeoutSeconds": 86400,
+            "HeartbeatSeconds": 7200,
+            "Parameters": {
+              "FunctionName": "${HitlNotifierArn}",
+              "Payload": {
+                "task_token.$": "$$.Task.Token",
+                "prd_key.$": "$.prd_key",
+                "feature_s3_uri.$": "$.feature_s3_uri",
+                "confidence.$": "$.confidence",
+                "feature_body.$": "$.feature_body"
+              }
+            },
+            "ResultPath": "$.hitl_decision",
+            "Catch": [
+              {
+                "ErrorEquals": ["States.Timeout"],
+                "ResultPath": "$.error",
+                "Next": "SendToDLQ"
+              },
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.error",
+                "Next": "SendToDLQ"
+              }
+            ],
+            "Next": "EvaluateHitlDecision"
+          },
+
+          "EvaluateHitlDecision": {
+            "Type": "Choice",
+            "Choices": [
+              {
+                "Variable": "$.hitl_decision.action",
+                "StringEquals": "approve",
+                "Next": "OpenPullRequest"
+              },
+              {
+                "Variable": "$.hitl_decision.action",
+                "StringEquals": "reject",
+                "Next": "RecordRejection"
+              }
+            ],
+            "Default": "RecordRejection"
+          },
+
+          "OpenPullRequest": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${OpenPrArn}",
+              "Payload": {
+                "feature_s3_uri.$": "$.feature_s3_uri",
+                "feature_body.$": "$.feature_body",
+                "prd_key.$": "$.prd_key",
+                "run_id.$": "$$.Execution.Input.run_id"
+              }
+            },
+            "ResultSelector": {
+              "pr_url.$": "$.Payload.pr_url"
+            },
+            "ResultPath": "$.pr",
+            "Retry": [
+              {
+                "ErrorEquals": ["States.TaskFailed"],
+                "IntervalSeconds": 3,
+                "MaxAttempts": 3,
+                "BackoffRate": 2
+              }
+            ],
+            "Catch": [
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.error",
+                "Next": "SendToDLQ"
+              }
+            ],
+            "End": true
+          },
+
+          "RecordRejection": {
+            "Type": "Pass",
+            "Result": {
+              "outcome": "rejected_by_reviewer"
+            },
+            "ResultPath": "$.outcome",
+            "End": true
+          },
+
+          "SendToDLQ": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${DlqHandlerArn}",
+              "Payload": {
+                "prd_key.$": "$.prd_key",
+                "error.$": "$.error",
+                "run_id.$": "$$.Execution.Input.run_id"
+              }
+            },
+            "End": true
+          }
+        }
+      },
+
+      "ItemSelector": {
+        "bucket.$": "$$.Map.Item.Value.bucket",
+        "key.$": "$$.Map.Item.Value.key",
+        "run_id.$": "$.run_id"
+      },
+
+      "ItemReader": {
+        "Resource": "arn:aws:states:::s3:getObject",
+        "ReaderConfig": {
+          "InputType": "JSON"
+        },
+        "Parameters": {
+          "Bucket.$": "$.manifest_bucket",
+          "Key.$": "$.manifest_key"
+        }
+      },
+
+      "MaxConcurrency": 10,
+      "ToleratedFailurePercentage": 20,
+      "ResultWriter": {
+        "Resource": "arn:aws:states:::s3:putObject",
+        "Parameters": {
+          "Bucket": "${ResultsBucket}",
+          "Prefix.$": "States.Format('runs/{}', $$.Execution.Input.run_id)"
+        }
+      },
+      "Label": "PerPrdProcessor",
+      "End": true
+    }
+  }
+}
